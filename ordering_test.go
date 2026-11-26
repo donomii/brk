@@ -376,3 +376,81 @@ func TestRetryServersOrderedDeliveryPreservesSendOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryServerOrderedDeliveryInterleavedMultiPeerHasNoGapsOrStalls(t *testing.T) {
+	deliveredA := make(chan UdpMessage, 8)
+	peerA, err := StartRetryUdpContext(context.Background(), "127.0.0.1", "0", RetryConfig{QueueLength: 16, OrderedDelivery: true, OrderingHoldTimeout: 10 * time.Second}, func(incoming, outgoing chan UdpMessage) {
+		for message := range incoming {
+			deliveredA <- message
+		}
+	})
+	if err != nil {
+		t.Fatalf("start ordered peerA failed: expected nil error, received %v", err)
+	}
+	defer closeRetryServer(t, peerA)
+
+	deliveredB := make(chan UdpMessage, 8)
+	peerB, err := StartRetryUdpContext(context.Background(), "127.0.0.1", "0", RetryConfig{QueueLength: 16, OrderedDelivery: true, OrderingHoldTimeout: 10 * time.Second}, func(incoming, outgoing chan UdpMessage) {
+		for message := range incoming {
+			deliveredB <- message
+		}
+	})
+	if err != nil {
+		t.Fatalf("start ordered peerB failed: expected nil error, received %v", err)
+	}
+	defer closeRetryServer(t, peerB)
+
+	sender, err := StartRetryUdpContext(context.Background(), "127.0.0.1", "0", RetryConfig{QueueLength: 32}, func(incoming, outgoing chan UdpMessage) {})
+	if err != nil {
+		t.Fatalf("start multi-peer sender failed: expected nil error, received %v", err)
+	}
+	defer closeRetryServer(t, sender)
+
+	const count = 4
+	deliveries := make([]*Delivery, 0, count*2)
+	for i := 0; i < count; i++ {
+		dA, err := sender.Send(context.Background(), SendRequest{Data: []byte(fmt.Sprintf("A-%d", i)), Target: peerA.LocalEndpoint()})
+		if err != nil {
+			t.Fatalf("send to peerA #%d failed: %v", i, err)
+		}
+		deliveries = append(deliveries, dA)
+
+		dB, err := sender.Send(context.Background(), SendRequest{Data: []byte(fmt.Sprintf("B-%d", i)), Target: peerB.LocalEndpoint()})
+		if err != nil {
+			t.Fatalf("send to peerB #%d failed: %v", i, err)
+		}
+		deliveries = append(deliveries, dB)
+	}
+
+	verifyContiguous := func(name string, ch chan UdpMessage, prefix string) {
+		var prevSeq int
+		for i := 0; i < count; i++ {
+			select {
+			case msg := <-ch:
+				want := fmt.Sprintf("%s-%d", prefix, i)
+				if string(msg.Data) != want {
+					t.Fatalf("%s message %d mismatch: expected %q, received %q", name, i, want, string(msg.Data))
+				}
+				if i > 0 && msg.Sequence != prevSeq+1 {
+					t.Fatalf("%s sequence gap at %d: expected %d, received %d", name, i, prevSeq+1, msg.Sequence)
+				}
+				prevSeq = msg.Sequence
+			case <-time.After(time.Second):
+				t.Fatalf("%s stalled waiting for message %d (possible sequence gap)", name, i)
+			}
+		}
+	}
+
+	verifyContiguous("peerA", deliveredA, "A")
+	verifyContiguous("peerB", deliveredB, "B")
+
+	for _, delivery := range deliveries {
+		result, err := delivery.Wait(context.Background())
+		if err != nil {
+			t.Fatalf("await multi-peer delivery failed: %v", err)
+		}
+		if result.Status != DeliveryAcknowledged {
+			t.Fatalf("multi-peer delivery status mismatch: expected %q, received %q", DeliveryAcknowledged, result.Status)
+		}
+	}
+}

@@ -33,7 +33,8 @@ func StartRetryUdpContext(ctx context.Context, hostName, portNum string, config 
 	seenCache := newReceivedMessageCache()
 	reassembly := newReassemblyCacheWithLimits(resolved.MaxReassemblyGroups, resolved.MaxReassemblyBytes, stats)
 	ordering := newOrderingCacheWithLimits(resolved.MaxOrderingHeldPeer, resolved.MaxOrderingHeldTotal, stats)
-	cache := map[int]retryCacheEntry{}
+	sequences := newPeerSequenceTracker()
+	cache := map[retryCacheKey]retryCacheEntry{}
 	cacheLock := sync.Mutex{}
 	appincoming := make(chan UdpMessage, resolved.QueueLength)
 	appoutgoing := make(chan UdpMessage, resolved.QueueLength)
@@ -58,12 +59,12 @@ func StartRetryUdpContext(ctx context.Context, hostName, portNum string, config 
 			defer retryTasks.Done()
 			forwardWriteResults(retryCtx, resolved, cache, &cacheLock, writeResults, stats)
 		}()
-		forwardRetryOutgoing(retryCtx, resolved, sessionID, cache, &cacheLock, appoutgoing, requests, netoutgoing, stats)
+		forwardRetryOutgoing(retryCtx, resolved, sessionID, sequences, cache, &cacheLock, appoutgoing, requests, netoutgoing, stats)
 		retryTasks.Wait()
 		finishPendingDeliveries(cache, &cacheLock, time.Now())
 	}
 
-	network, err := startUdpContext(retryCtx, hostName, portNum, resolved.QueueLength, stats, writeResults, retryProcessor)
+	network, err := startUdpContext(retryCtx, hostName, portNum, resolved.QueueLength, stats, writeResults, true, retryProcessor)
 	if err != nil {
 		retryCancel()
 		return nil, err
@@ -90,7 +91,7 @@ func StartRetryUdp(hostName, portNum string, processor func(a, b chan UdpMessage
 	return server.Incoming, server.Outgoing
 }
 
-func retryCachedMessages(ctx context.Context, config RetryConfig, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, stats *DeliveryStats) {
+func retryCachedMessages(ctx context.Context, config RetryConfig, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, stats *DeliveryStats) {
 	ticker := time.NewTicker(config.RetryInterval)
 	defer ticker.Stop()
 	for {
@@ -103,7 +104,7 @@ func retryCachedMessages(ctx context.Context, config RetryConfig, cache map[int]
 	}
 }
 
-func forwardRetryIncoming(ctx context.Context, config RetryConfig, seenCache *receivedMessageCache, reassembly *reassemblyCache, ordering *orderingCache, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, appincoming, netincoming, netoutgoing chan UdpMessage, stats *DeliveryStats) {
+func forwardRetryIncoming(ctx context.Context, config RetryConfig, seenCache *receivedMessageCache, reassembly *reassemblyCache, ordering *orderingCache, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, appincoming, netincoming, netoutgoing chan UdpMessage, stats *DeliveryStats) {
 	defer close(appincoming)
 	var flushTicks <-chan time.Time
 	if config.OrderedDelivery {
@@ -162,27 +163,27 @@ func validateRetryPacket(message UdpMessage, config RetryConfig, stats *Delivery
 	return true
 }
 
-func forwardRetryOutgoing(ctx context.Context, config RetryConfig, sessionID SessionID, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, appoutgoing chan UdpMessage, requests chan outboundRequest, netoutgoing chan UdpMessage, stats *DeliveryStats) {
+func forwardRetryOutgoing(ctx context.Context, config RetryConfig, sessionID SessionID, sequences *peerSequenceTracker, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, appoutgoing chan UdpMessage, requests chan outboundRequest, netoutgoing chan UdpMessage, stats *DeliveryStats) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case request := <-requests:
-			if !queueOutgoingRequest(ctx, config, sessionID, request, cache, cacheLock, netoutgoing, stats) {
+			if !queueOutgoingRequest(ctx, config, sessionID, sequences, request, cache, cacheLock, netoutgoing, stats) {
 				return
 			}
 		case message, ok := <-appoutgoing:
 			if !ok {
 				return
 			}
-			if !queueOutgoingRequest(ctx, config, sessionID, outboundRequest{Message: message}, cache, cacheLock, netoutgoing, stats) {
+			if !queueOutgoingRequest(ctx, config, sessionID, sequences, outboundRequest{Message: message}, cache, cacheLock, netoutgoing, stats) {
 				return
 			}
 		}
 	}
 }
 
-func retransmitExpiredMessages(ctx context.Context, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, now time.Time, config RetryConfig, stats *DeliveryStats) int {
+func retransmitExpiredMessages(ctx context.Context, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, now time.Time, config RetryConfig, stats *DeliveryStats) int {
 	keys := cachedSequences(cache, cacheLock)
 	retransmitted := 0
 	for _, key := range keys {
@@ -207,7 +208,7 @@ func retransmitExpiredMessages(ctx context.Context, cache map[int]retryCacheEntr
 	return retransmitted
 }
 
-func prepareRetryAction(cache map[int]retryCacheEntry, cacheLock *sync.Mutex, key int, now time.Time, config RetryConfig) retryAction {
+func prepareRetryAction(cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, key retryCacheKey, now time.Time, config RetryConfig) retryAction {
 	cacheLock.Lock()
 	defer cacheLock.Unlock()
 	entry, ok := cache[key]
@@ -245,18 +246,23 @@ func prepareRetryAction(cache map[int]retryCacheEntry, cacheLock *sync.Mutex, ke
 	return retryAction{Entry: entry, Send: true}
 }
 
-func cachedSequences(cache map[int]retryCacheEntry, cacheLock *sync.Mutex) []int {
+func cachedSequences(cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex) []retryCacheKey {
 	cacheLock.Lock()
 	defer cacheLock.Unlock()
-	keys := make([]int, 0, len(cache))
+	keys := make([]retryCacheKey, 0, len(cache))
 	for key := range cache {
 		keys = append(keys, key)
 	}
-	sort.Ints(keys)
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Sequence != keys[j].Sequence {
+			return keys[i].Sequence < keys[j].Sequence
+		}
+		return keys[i].MessageID < keys[j].MessageID
+	})
 	return keys
 }
 
-func forwardWriteResults(ctx context.Context, config RetryConfig, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, results chan WriteResult, stats *DeliveryStats) {
+func forwardWriteResults(ctx context.Context, config RetryConfig, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, results chan WriteResult, stats *DeliveryStats) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -270,9 +276,10 @@ func forwardWriteResults(ctx context.Context, config RetryConfig, cache map[int]
 	}
 }
 
-func handleWriteResult(config RetryConfig, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, result WriteResult, stats *DeliveryStats) {
+func handleWriteResult(config RetryConfig, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, result WriteResult, stats *DeliveryStats) {
+	key := retryCacheKey{Sequence: result.Sequence, MessageID: result.MessageID}
 	cacheLock.Lock()
-	entry, exists := cache[result.Sequence]
+	entry, exists := cache[key]
 	if !exists || entry.Message.SessionID != result.SessionID || entry.Message.MessageID != result.MessageID {
 		cacheLock.Unlock()
 		return
@@ -285,10 +292,10 @@ func handleWriteResult(config RetryConfig, cache map[int]retryCacheEntry, cacheL
 	now := result.Finished
 	action := writeResultAction(entry, result, now, config)
 	if action.Terminal {
-		delete(cache, result.Sequence)
+		delete(cache, key)
 	} else {
 		entry.NextRetry = now.Add(retryDelay(config, entry.Message.MessageID, entry.Attempts))
-		cache[result.Sequence] = entry
+		cache[key] = entry
 	}
 	cacheLock.Unlock()
 	if action.Terminal {
@@ -354,7 +361,7 @@ func completeEntryDelivery(entry retryCacheEntry, status DeliveryStatus, reason 
 	completeDelivery(entry.Delivery, result)
 }
 
-func finishPendingDeliveries(cache map[int]retryCacheEntry, cacheLock *sync.Mutex, now time.Time) {
+func finishPendingDeliveries(cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, now time.Time) {
 	cacheLock.Lock()
 	entries := make([]retryCacheEntry, 0, len(cache))
 	for key, entry := range cache {
@@ -367,7 +374,7 @@ func finishPendingDeliveries(cache map[int]retryCacheEntry, cacheLock *sync.Mute
 	}
 }
 
-func handleRetryIncoming(ctx context.Context, message UdpMessage, seenCache *receivedMessageCache, reassembly *reassemblyCache, ordering *orderingCache, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, config RetryConfig, appincoming, netoutgoing chan UdpMessage, stats *DeliveryStats, now time.Time) bool {
+func handleRetryIncoming(ctx context.Context, message UdpMessage, seenCache *receivedMessageCache, reassembly *reassemblyCache, ordering *orderingCache, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, config RetryConfig, appincoming, netoutgoing chan UdpMessage, stats *DeliveryStats, now time.Time) bool {
 	if message.Type == ackType {
 		entry, removed := removeAcknowledgedMessage(message, cache, cacheLock)
 		if removed {
@@ -377,14 +384,19 @@ func handleRetryIncoming(ctx context.Context, message UdpMessage, seenCache *rec
 		return true
 	}
 
-	newMessage := rememberIncomingMessage(message, seenCache, config.DuplicateTTL, now)
-	if newMessage {
-		if !deliverIncomingMessage(ctx, message, reassembly, ordering, config, appincoming, now) {
-			return false
-		}
-	} else {
+	key := incomingMessageKey(message)
+	if seenCache.has(key, config.DuplicateTTL, now) {
 		stats.addDuplicate()
 		logDuplicate(message)
+	} else {
+		accepted, ok := deliverIncomingMessage(ctx, message, reassembly, ordering, config, appincoming, now)
+		if !ok {
+			return false
+		}
+		if !accepted {
+			return true
+		}
+		seenCache.remember(key, config.DuplicateTTL, now)
 	}
 
 	acknowledgement := acknowledgementForMessage(message, now)
@@ -405,31 +417,35 @@ func handleRetryIncoming(ctx context.Context, message UdpMessage, seenCache *rec
 // deliverIncomingMessage forwards an application message to appincoming.
 // Fragments are collected until their group completes; only the assembled
 // message reaches the application. With ordered delivery, messages pass
-// through the per-peer hold-back queue first. The bool is false only when ctx
-// is cancelled mid-send, matching handleRetryIncoming's return contract.
-func deliverIncomingMessage(ctx context.Context, message UdpMessage, reassembly *reassemblyCache, ordering *orderingCache, config RetryConfig, appincoming chan UdpMessage, now time.Time) bool {
+// through the per-peer hold-back queue first. accepted is false when the
+// message (e.g. a rejected fragment) must not be acknowledged; ok is false
+// only when ctx is cancelled mid-send, matching handleRetryIncoming's contract.
+func deliverIncomingMessage(ctx context.Context, message UdpMessage, reassembly *reassemblyCache, ordering *orderingCache, config RetryConfig, appincoming chan UdpMessage, now time.Time) (bool, bool) {
 	spanStart := message.Sequence
 	if message.FragmentCount > 0 {
 		assembled, start, complete, err := reassembly.add(message, config.ReassemblyTTL, now)
 		if err != nil {
 			logReassemblyFailure(message, err)
-			return true
+			return false, true
 		}
 		if !complete {
-			return true
+			return true, true
 		}
 		message = assembled
 		spanStart = start
 	}
 	if !config.OrderedDelivery {
-		return sendToApp(ctx, appincoming, message)
+		if !sendToApp(ctx, appincoming, message) {
+			return false, false
+		}
+		return true, true
 	}
 	for _, released := range ordering.add(message, spanStart, now) {
 		if !sendToApp(ctx, appincoming, released) {
-			return false
+			return false, false
 		}
 	}
-	return true
+	return true, true
 }
 
 func sendToApp(ctx context.Context, appincoming chan UdpMessage, message UdpMessage) bool {
@@ -445,14 +461,15 @@ func acknowledgementForMessage(message UdpMessage, now time.Time) UdpMessage {
 	return UdpMessage{Address: message.Address, Port: message.Port, Sequence: message.Sequence, Type: ackType, Cached: now, Version: message.Version, SessionID: message.SessionID, MessageID: message.MessageID}
 }
 
-func removeAcknowledgedMessage(message UdpMessage, cache map[int]retryCacheEntry, cacheLock *sync.Mutex) (retryCacheEntry, bool) {
+func removeAcknowledgedMessage(message UdpMessage, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex) (retryCacheEntry, bool) {
+	key := retryCacheKey{Sequence: message.Sequence, MessageID: message.MessageID}
 	cacheLock.Lock()
 	defer cacheLock.Unlock()
-	entry, exists := cache[message.Sequence]
+	entry, exists := cache[key]
 	if !exists || !acknowledgementMatchesTarget(message, entry.Message) {
 		return retryCacheEntry{}, false
 	}
-	delete(cache, message.Sequence)
+	delete(cache, key)
 	return entry, true
 }
 
@@ -471,9 +488,12 @@ func acknowledgementMatchesTarget(acknowledgement, outgoing UdpMessage) bool {
 	return sourceIP != nil && targetIP.Equal(sourceIP)
 }
 
+func incomingMessageKey(message UdpMessage) receivedMessageKey {
+	return receivedMessageKey{Address: message.Address, Port: message.Port, Sequence: message.Sequence, SessionID: message.SessionID, MessageID: message.MessageID}
+}
+
 func rememberIncomingMessage(message UdpMessage, seenCache *receivedMessageCache, duplicateTTL time.Duration, now time.Time) bool {
-	key := receivedMessageKey{Address: message.Address, Port: message.Port, Sequence: message.Sequence, SessionID: message.SessionID, MessageID: message.MessageID}
-	return seenCache.remember(key, duplicateTTL, now)
+	return seenCache.remember(incomingMessageKey(message), duplicateTTL, now)
 }
 
 // receivedMessageCache tracks recently delivered message identities. Entries
@@ -482,6 +502,7 @@ func rememberIncomingMessage(message UdpMessage, seenCache *receivedMessageCache
 type receivedMessageCache struct {
 	entries map[receivedMessageKey]time.Time
 	queue   []receivedMessageRecord
+	popped  int
 }
 
 type receivedMessageRecord struct {
@@ -493,6 +514,12 @@ func newReceivedMessageCache() *receivedMessageCache {
 	return &receivedMessageCache{entries: map[receivedMessageKey]time.Time{}}
 }
 
+func (cache *receivedMessageCache) has(key receivedMessageKey, duplicateTTL time.Duration, now time.Time) bool {
+	cache.prune(duplicateTTL, now)
+	_, exists := cache.entries[key]
+	return exists
+}
+
 func (cache *receivedMessageCache) remember(key receivedMessageKey, duplicateTTL time.Duration, now time.Time) bool {
 	cache.prune(duplicateTTL, now)
 	_, exists := cache.entries[key]
@@ -500,14 +527,20 @@ func (cache *receivedMessageCache) remember(key receivedMessageKey, duplicateTTL
 		return false
 	}
 	cache.entries[key] = now
+	oldCap := cap(cache.queue)
 	cache.queue = append(cache.queue, receivedMessageRecord{key: key, seenAt: now})
+	if cap(cache.queue) != oldCap {
+		cache.popped = 0
+	}
 	return true
 }
 
 func (cache *receivedMessageCache) prune(duplicateTTL time.Duration, now time.Time) {
 	for len(cache.queue) > 0 && now.Sub(cache.queue[0].seenAt) > duplicateTTL {
 		record := cache.queue[0]
+		cache.queue[0] = receivedMessageRecord{}
 		cache.queue = cache.queue[1:]
+		cache.popped++
 		// Defensive: delete only the map entry this exact record created, so a
 		// later re-add of the same key can never be removed by a stale record.
 		if seenAt, exists := cache.entries[record.key]; exists && seenAt.Equal(record.seenAt) {
@@ -516,14 +549,23 @@ func (cache *receivedMessageCache) prune(duplicateTTL time.Duration, now time.Ti
 	}
 	if len(cache.queue) == 0 {
 		cache.queue = nil
+		cache.popped = 0
+		return
+	}
+	const minCompactPopped = 64
+	if (cache.popped >= minCompactPopped && cache.popped >= len(cache.queue)) || (cap(cache.queue) >= minCompactPopped*2 && len(cache.queue)*4 <= cap(cache.queue)) {
+		compacted := make([]receivedMessageRecord, len(cache.queue))
+		copy(compacted, cache.queue)
+		cache.queue = compacted
+		cache.popped = 0
 	}
 }
 
-func queueOutgoingRequest(ctx context.Context, config RetryConfig, sessionID SessionID, request outboundRequest, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, stats *DeliveryStats) bool {
+func queueOutgoingRequest(ctx context.Context, config RetryConfig, sessionID SessionID, sequences *peerSequenceTracker, request outboundRequest, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, stats *DeliveryStats) bool {
 	now := time.Now()
 	limit := fragmentPayloadLimit(config)
 	if len(request.Message.Data) <= limit {
-		return queuePreparedMessage(ctx, config, sessionID, request.Message, request.Delivery, nil, cache, cacheLock, netoutgoing, stats, now)
+		return queuePreparedMessage(ctx, config, sessionID, sequences, request.Message, request.Delivery, nil, cache, cacheLock, netoutgoing, stats, now)
 	}
 	fragmentCount := 1 + (len(request.Message.Data)-1)/limit
 	pending, available := pendingCapacity(cache, cacheLock, config.MaxPending)
@@ -543,27 +585,28 @@ func queueOutgoingRequest(ctx context.Context, config RetryConfig, sessionID Ses
 		group = newFragmentGroupDelivery(request.Delivery, len(fragments), now)
 	}
 	for _, fragment := range fragments {
-		if !queuePreparedMessage(ctx, config, sessionID, fragment, nil, group, cache, cacheLock, netoutgoing, stats, now) {
+		if !queuePreparedMessage(ctx, config, sessionID, sequences, fragment, nil, group, cache, cacheLock, netoutgoing, stats, now) {
 			return false
 		}
 	}
 	return true
 }
 
-func pendingCapacity(cache map[int]retryCacheEntry, cacheLock *sync.Mutex, maximum int) (int, int) {
+func pendingCapacity(cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, maximum int) (int, int) {
 	cacheLock.Lock()
 	defer cacheLock.Unlock()
 	pending := len(cache)
 	return pending, maximum - pending
 }
 
-func queuePreparedMessage(ctx context.Context, config RetryConfig, sessionID SessionID, message UdpMessage, delivery *Delivery, group *fragmentGroupDelivery, cache map[int]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, stats *DeliveryStats, now time.Time) bool {
-	prepared, err := prepareOutgoingMessage(message, config, sessionID, now)
+func queuePreparedMessage(ctx context.Context, config RetryConfig, sessionID SessionID, sequences *peerSequenceTracker, message UdpMessage, delivery *Delivery, group *fragmentGroupDelivery, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex, netoutgoing chan UdpMessage, stats *DeliveryStats, now time.Time) bool {
+	prepared, err := prepareOutgoingMessage(message, config, sessionID, sequences, now)
 	if err != nil {
 		rejectOutgoingEntry(retryCacheEntry{Message: prepared, AcceptedAt: now, Delivery: delivery, Fragment: group}, err, DeliveryReasonInvalidMessage, now, stats)
 		return true
 	}
 	entry := retryCacheEntry{Message: prepared, AcceptedAt: now, Attempts: 1, InFlight: true, Delivery: delivery, Fragment: group}
+	key := retryCacheKey{Sequence: prepared.Sequence, MessageID: prepared.MessageID}
 	cacheLock.Lock()
 	pending := len(cache)
 	if pending >= config.MaxPending {
@@ -572,7 +615,7 @@ func queuePreparedMessage(ctx context.Context, config RetryConfig, sessionID Ses
 		rejectOutgoingEntry(retryCacheEntry{Message: prepared, AcceptedAt: now, Delivery: delivery, Fragment: group}, err, DeliveryReasonPendingLimit, now, stats)
 		return true
 	}
-	cache[prepared.Sequence] = entry
+	cache[key] = entry
 	cacheLock.Unlock()
 	select {
 	case netoutgoing <- prepared:
@@ -584,10 +627,9 @@ func queuePreparedMessage(ctx context.Context, config RetryConfig, sessionID Ses
 	}
 }
 
-func prepareOutgoingMessage(message UdpMessage, config RetryConfig, sessionID SessionID, now time.Time) (UdpMessage, error) {
+func prepareOutgoingMessage(message UdpMessage, config RetryConfig, sessionID SessionID, sequences *peerSequenceTracker, now time.Time) (UdpMessage, error) {
 	message.Version = config.WireVersion
 	message.SessionID = sessionID
-	message.Sequence = getSequence()
 	message.Type = ""
 	message.Cached = now
 	if message.MessageID == "" {
@@ -605,6 +647,10 @@ func prepareOutgoingMessage(message UdpMessage, config RetryConfig, sessionID Se
 	if message.Address == "" {
 		return message, fmt.Errorf("queue retry UDP message %q failed: expected nonempty target address", message.MessageID)
 	}
+	if sequences == nil {
+		sequences = defaultPeerSequences
+	}
+	message.Sequence = sequences.next(message.Address, message.Port)
 	authenticated, err := applyMessageAuthentication(message, config.AuthenticationKey)
 	if err != nil {
 		return message, err
@@ -620,11 +666,12 @@ func rejectOutgoingEntry(entry retryCacheEntry, err error, reason DeliveryReason
 	completeEntryDelivery(entry, DeliveryRejected, reason, now)
 }
 
-func removeQueuedMessage(message UdpMessage, cache map[int]retryCacheEntry, cacheLock *sync.Mutex) {
+func removeQueuedMessage(message UdpMessage, cache map[retryCacheKey]retryCacheEntry, cacheLock *sync.Mutex) {
+	key := retryCacheKey{Sequence: message.Sequence, MessageID: message.MessageID}
 	cacheLock.Lock()
 	defer cacheLock.Unlock()
-	entry, exists := cache[message.Sequence]
+	entry, exists := cache[key]
 	if exists && entry.Message.MessageID == message.MessageID {
-		delete(cache, message.Sequence)
+		delete(cache, key)
 	}
 }

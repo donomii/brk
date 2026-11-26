@@ -61,12 +61,12 @@ func TestFragmentedMessageRejectsBeforeQueueingWhenEveryFragmentCannotFit(t *tes
 	messageID := MessageID("ffeeddccbbaa99887766554433221100")
 	delivery := newDelivery(messageID)
 	request := outboundRequest{Message: UdpMessage{Data: []byte("eightbit"), Address: "127.0.0.1", Port: 9000, MessageID: messageID}, Delivery: delivery}
-	cache := map[int]retryCacheEntry{41: {Message: UdpMessage{Sequence: 41}}}
+	cache := map[retryCacheKey]retryCacheEntry{{Sequence: 41}: {Message: UdpMessage{Sequence: 41}}}
 	cacheLock := sync.Mutex{}
 	networkOutgoing := make(chan UdpMessage, 2)
 	stats := NewDeliveryStats()
 
-	if continued := queueOutgoingRequest(context.Background(), config, SessionID("00112233445566778899aabbccddeeff"), request, cache, &cacheLock, networkOutgoing, stats); !continued {
+	if continued := queueOutgoingRequest(context.Background(), config, SessionID("00112233445566778899aabbccddeeff"), newPeerSequenceTracker(), request, cache, &cacheLock, networkOutgoing, stats); !continued {
 		t.Fatalf("fragmented pending rejection stopped forwarding: expected true, received false")
 	}
 	result, err := delivery.Wait(context.Background())
@@ -308,6 +308,84 @@ func TestRetryServersDeliverLargeFragmentedMessage(t *testing.T) {
 				t.Fatalf("fragmented delivery status mismatch: expected %q, received %q", DeliveryAcknowledged, terminal.Status)
 			}
 		})
+	}
+}
+
+func TestRejectedFragmentDoesNotAcknowledge(t *testing.T) {
+	now := time.Now()
+	stats := NewDeliveryStats()
+	seenCache := newReceivedMessageCache()
+	reassembly := newReassemblyCacheWithLimits(4, 5, stats)
+	ordering := newOrderingCache()
+	cache := map[retryCacheKey]retryCacheEntry{}
+	cacheLock := sync.Mutex{}
+	config := DefaultRetryConfig()
+	appincoming := make(chan UdpMessage, 4)
+	netoutgoing := make(chan UdpMessage, 4)
+
+	session := SessionID("00112233445566778899aabbccddeeff")
+	oversized := UdpMessage{
+		Data:          []byte("123456"),
+		Address:       "127.0.0.1",
+		Port:          5000,
+		Sequence:      10,
+		Version:       ProtocolV1,
+		SessionID:     session,
+		MessageID:     MessageID("11111111111111111111111111111111"),
+		FragmentGroup: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		FragmentIndex: 0,
+		FragmentCount: 2,
+	}
+
+	// Both initial arrival and a retransmission of a rejected fragment must not ACK.
+	for attempt := 1; attempt <= 2; attempt++ {
+		if ok := handleRetryIncoming(context.Background(), oversized, seenCache, reassembly, ordering, cache, &cacheLock, config, appincoming, netoutgoing, stats, now); !ok {
+			t.Fatalf("attempt %d: rejected fragment stopped incoming loop", attempt)
+		}
+		if len(netoutgoing) != 0 {
+			t.Fatalf("attempt %d: rejected oversized fragment produced %d ACKs, expected 0", attempt, len(netoutgoing))
+		}
+		if len(seenCache.entries) != 0 {
+			t.Fatalf("attempt %d: rejected oversized fragment was cached in seenCache (%d entries)", attempt, len(seenCache.entries))
+		}
+	}
+
+	// Mismatched FragmentCount must also not ACK (while the initial valid fragment does ACK).
+	first := UdpMessage{
+		Data:          []byte("ab"),
+		Address:       "127.0.0.1",
+		Port:          5000,
+		Sequence:      11,
+		Version:       ProtocolV1,
+		SessionID:     session,
+		MessageID:     MessageID("22222222222222222222222222222222"),
+		FragmentGroup: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		FragmentIndex: 0,
+		FragmentCount: 2,
+	}
+	if ok := handleRetryIncoming(context.Background(), first, seenCache, reassembly, ordering, cache, &cacheLock, config, appincoming, netoutgoing, stats, now); !ok {
+		t.Fatalf("valid fragment stopped incoming loop")
+	}
+	if len(netoutgoing) != 1 {
+		t.Fatalf("valid fragment ACK count mismatch: expected 1, received %d", len(netoutgoing))
+	}
+	<-netoutgoing
+
+	mismatched := first
+	mismatched.Sequence = 12
+	mismatched.MessageID = MessageID("33333333333333333333333333333333")
+	mismatched.FragmentIndex = 1
+	mismatched.FragmentCount = 3
+	for attempt := 1; attempt <= 2; attempt++ {
+		if ok := handleRetryIncoming(context.Background(), mismatched, seenCache, reassembly, ordering, cache, &cacheLock, config, appincoming, netoutgoing, stats, now); !ok {
+			t.Fatalf("attempt %d: mismatched fragment stopped incoming loop", attempt)
+		}
+		if len(netoutgoing) != 0 {
+			t.Fatalf("attempt %d: mismatched fragment produced %d ACKs, expected 0", attempt, len(netoutgoing))
+		}
+	}
+	if stats.Snapshot().ReassemblyRejections != 4 {
+		t.Fatalf("reassembly rejection stats mismatch: expected 4, received %d", stats.Snapshot().ReassemblyRejections)
 	}
 }
 

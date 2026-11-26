@@ -7,11 +7,11 @@ import (
 
 // Ordered delivery holds inbound application messages back per peer session
 // until every earlier sequence has been delivered, so the application reads
-// them in the sender's order. Sequences come from one process-wide counter, so
-// a gap in one stream can belong to traffic for another target and may never
-// fill; a held message therefore waits at most OrderingHoldTimeout before its
-// stream releases it and moves on. A message arriving after its slot was
-// passed is delivered immediately rather than dropped.
+// them in the sender's order. Each sender assigns contiguous per-peer
+// sequences, so gaps arise from lost or dropped packets (or legacy senders);
+// a held message waits at most OrderingHoldTimeout before its stream releases
+// it and moves on. A message arriving after its slot was passed is delivered
+// immediately rather than dropped.
 
 // orderingStreamKey identifies one sending session at one peer endpoint.
 type orderingStreamKey struct {

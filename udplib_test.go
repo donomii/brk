@@ -387,7 +387,7 @@ func TestRetryUdpServerStopsWhenNetworkCloses(t *testing.T) {
 
 func TestHandleRetryIncomingAcknowledgesNewMessagesAndDropsDuplicates(t *testing.T) {
 	seenCache := newReceivedMessageCache()
-	cache := map[int]retryCacheEntry{}
+	cache := map[retryCacheKey]retryCacheEntry{}
 	cacheLock := sync.Mutex{}
 	config := DefaultRetryConfig()
 	stats := NewDeliveryStats()
@@ -428,7 +428,7 @@ func TestHandleRetryIncomingAcknowledgesNewMessagesAndDropsDuplicates(t *testing
 
 func TestHandleRetryIncomingKeepsSameSequenceFromDifferentPeers(t *testing.T) {
 	seenCache := newReceivedMessageCache()
-	cache := map[int]retryCacheEntry{}
+	cache := map[retryCacheKey]retryCacheEntry{}
 	cacheLock := sync.Mutex{}
 	config := DefaultRetryConfig()
 	stats := NewDeliveryStats()
@@ -456,7 +456,7 @@ func TestHandleRetryIncomingKeepsSameSequenceFromDifferentPeers(t *testing.T) {
 
 func TestHandleRetryIncomingDoesNotAcknowledgeUndeliveredMessage(t *testing.T) {
 	seenCache := newReceivedMessageCache()
-	cache := map[int]retryCacheEntry{}
+	cache := map[retryCacheKey]retryCacheEntry{}
 	cacheLock := sync.Mutex{}
 	appincoming := make(chan UdpMessage)
 	netoutgoing := make(chan UdpMessage, 1)
@@ -475,7 +475,7 @@ func TestHandleRetryIncomingDoesNotAcknowledgeUndeliveredMessage(t *testing.T) {
 
 func TestHandleRetryIncomingRemovesAcknowledgedCacheEntry(t *testing.T) {
 	seenCache := newReceivedMessageCache()
-	cache := map[int]retryCacheEntry{55: {Message: UdpMessage{Address: "127.0.0.1", Port: 1234, Sequence: 55}}}
+	cache := map[retryCacheKey]retryCacheEntry{{Sequence: 55}: {Message: UdpMessage{Address: "127.0.0.1", Port: 1234, Sequence: 55}}}
 	cacheLock := sync.Mutex{}
 	config := DefaultRetryConfig()
 	stats := NewDeliveryStats()
@@ -485,7 +485,7 @@ func TestHandleRetryIncomingRemovesAcknowledgedCacheEntry(t *testing.T) {
 	handleRetryIncoming(context.Background(), UdpMessage{Address: "127.0.0.1", Port: 1234, Sequence: 55, Type: ackType}, seenCache, newReassemblyCache(), newOrderingCache(), cache, &cacheLock, config, appincoming, netoutgoing, stats, time.Now())
 
 	cacheLock.Lock()
-	_, exists := cache[55]
+	_, exists := cache[retryCacheKey{Sequence: 55}]
 	cacheLock.Unlock()
 	if exists {
 		t.Fatalf("cache removal mismatch: expected sequence %d to be absent", 55)
@@ -502,7 +502,7 @@ func TestHandleRetryIncomingRemovesAcknowledgedCacheEntry(t *testing.T) {
 
 func TestHandleRetryIncomingRejectsWrongPeerAcknowledgement(t *testing.T) {
 	seenCache := newReceivedMessageCache()
-	cache := map[int]retryCacheEntry{55: {Message: UdpMessage{Address: "127.0.0.1", Port: 1234, Sequence: 55}}}
+	cache := map[retryCacheKey]retryCacheEntry{{Sequence: 55}: {Message: UdpMessage{Address: "127.0.0.1", Port: 1234, Sequence: 55}}}
 	cacheLock := sync.Mutex{}
 	stats := NewDeliveryStats()
 
@@ -515,7 +515,7 @@ func TestHandleRetryIncomingRejectsWrongPeerAcknowledgement(t *testing.T) {
 	}
 
 	cacheLock.Lock()
-	_, exists := cache[55]
+	_, exists := cache[retryCacheKey{Sequence: 55}]
 	cacheLock.Unlock()
 	if !exists {
 		t.Fatalf("wrong-peer acknowledgement mismatch: expected sequence %d to remain cached", 55)
@@ -527,11 +527,12 @@ func TestHandleRetryIncomingRejectsWrongPeerAcknowledgement(t *testing.T) {
 
 func TestAcknowledgementDoesNotRestorePreparedRetry(t *testing.T) {
 	now := time.Now()
-	cache := map[int]retryCacheEntry{
-		55: {Message: UdpMessage{Address: "127.0.0.1", Port: 1234, Sequence: 55, Cached: now.Add(-3 * time.Second)}, Attempts: 1},
+	key := retryCacheKey{Sequence: 55}
+	cache := map[retryCacheKey]retryCacheEntry{
+		key: {Message: UdpMessage{Address: "127.0.0.1", Port: 1234, Sequence: 55, Cached: now.Add(-3 * time.Second)}, Attempts: 1},
 	}
 	cacheLock := sync.Mutex{}
-	action := prepareRetryAction(cache, &cacheLock, 55, now, DefaultRetryConfig())
+	action := prepareRetryAction(cache, &cacheLock, key, now, DefaultRetryConfig())
 	if !action.Send || action.Terminal {
 		t.Fatalf("prepared retry mismatch: expected send=true and terminal=false, received send=%v terminal=%v", action.Send, action.Terminal)
 	}
@@ -544,7 +545,7 @@ func TestAcknowledgementDoesNotRestorePreparedRetry(t *testing.T) {
 	netoutgoing <- action.Entry.Message
 
 	cacheLock.Lock()
-	_, exists := cache[55]
+	_, exists := cache[key]
 	cacheLock.Unlock()
 	if exists {
 		t.Fatalf("prepared retry cache mismatch: expected sequence %d to remain absent after send", 55)
@@ -590,11 +591,48 @@ func TestReceivedMessageCachePruneKeepsReaddedIdentity(t *testing.T) {
 	}
 }
 
+func TestReceivedMessageCacheCompactsAndZerosPoppedRecords(t *testing.T) {
+	now := time.Now()
+	seenCache := newReceivedMessageCache()
+
+	for i := 0; i < 200; i++ {
+		key := receivedMessageKey{Address: "127.0.0.1", Port: 1000, Sequence: i}
+		if !seenCache.remember(key, time.Second, now) {
+			t.Fatalf("remember %d failed", i)
+		}
+	}
+	// Add 10 newer entries inside the TTL so the queue is never completely emptied.
+	mid := now.Add(500 * time.Millisecond)
+	for i := 200; i < 210; i++ {
+		key := receivedMessageKey{Address: "127.0.0.1", Port: 1000, Sequence: i}
+		if !seenCache.remember(key, time.Second, mid) {
+			t.Fatalf("remember %d failed", i)
+		}
+	}
+	backing := seenCache.queue[:len(seenCache.queue)]
+
+	// Advance past the first 200 entries' TTL while keeping the last 10 live.
+	seenCache.prune(time.Second, now.Add(1200*time.Millisecond))
+
+	if backing[0] != (receivedMessageRecord{}) {
+		t.Fatalf("popped backing-array slot was not zeroed: received %+v", backing[0])
+	}
+	if len(seenCache.entries) != 10 || len(seenCache.queue) != 10 {
+		t.Fatalf("compacted cache size mismatch: expected 10 entries and 10 queued records, received %d and %d", len(seenCache.entries), len(seenCache.queue))
+	}
+	if seenCache.popped != 0 {
+		t.Fatalf("compacted popped counter mismatch: expected 0, received %d", seenCache.popped)
+	}
+	if cap(seenCache.queue) >= 200 {
+		t.Fatalf("compacted queue capacity mismatch: expected capacity < 200, received %d", cap(seenCache.queue))
+	}
+}
+
 func TestRetransmitExpiredMessages(t *testing.T) {
 	now := time.Now()
-	cache := map[int]retryCacheEntry{
-		10: {Message: UdpMessage{Address: "127.0.0.1", Port: 1200, Sequence: 10, Cached: now.Add(-3 * time.Second)}, Attempts: 1},
-		11: {Message: UdpMessage{Address: "127.0.0.1", Port: 1201, Sequence: 11, Cached: now}, Attempts: 1},
+	cache := map[retryCacheKey]retryCacheEntry{
+		{Sequence: 10}: {Message: UdpMessage{Address: "127.0.0.1", Port: 1200, Sequence: 10, Cached: now.Add(-3 * time.Second)}, Attempts: 1},
+		{Sequence: 11}: {Message: UdpMessage{Address: "127.0.0.1", Port: 1201, Sequence: 11, Cached: now}, Attempts: 1},
 	}
 	cacheLock := sync.Mutex{}
 	netoutgoing := make(chan UdpMessage, 1)
@@ -612,7 +650,7 @@ func TestRetransmitExpiredMessages(t *testing.T) {
 	}
 
 	cacheLock.Lock()
-	cached := cache[10]
+	cached := cache[retryCacheKey{Sequence: 10}]
 	cacheLock.Unlock()
 	if !cached.Message.Cached.Equal(now) {
 		t.Fatalf("cache timestamp mismatch: expected %v, received %v", now, cached.Message.Cached)
@@ -633,8 +671,8 @@ func TestRetransmitExpiredMessages(t *testing.T) {
 
 func TestRetransmitExpiredMessagesDropsAfterMaxAttempts(t *testing.T) {
 	now := time.Now()
-	cache := map[int]retryCacheEntry{
-		10: {Message: UdpMessage{Address: "127.0.0.1", Port: 1200, Sequence: 10, Cached: now.Add(-3 * time.Second)}, Attempts: 2},
+	cache := map[retryCacheKey]retryCacheEntry{
+		{Sequence: 10}: {Message: UdpMessage{Address: "127.0.0.1", Port: 1200, Sequence: 10, Cached: now.Add(-3 * time.Second)}, Attempts: 2},
 	}
 	cacheLock := sync.Mutex{}
 	netoutgoing := make(chan UdpMessage, 1)
@@ -648,7 +686,7 @@ func TestRetransmitExpiredMessagesDropsAfterMaxAttempts(t *testing.T) {
 	}
 
 	cacheLock.Lock()
-	_, exists := cache[10]
+	_, exists := cache[retryCacheKey{Sequence: 10}]
 	cacheLock.Unlock()
 	if exists {
 		t.Fatalf("dropped cache mismatch: expected sequence %d to be absent", 10)
@@ -659,7 +697,7 @@ func TestRetransmitExpiredMessagesDropsAfterMaxAttempts(t *testing.T) {
 }
 
 func TestQueueOutgoingRequestRejectsInvalidMessageWithoutCaching(t *testing.T) {
-	cache := map[int]retryCacheEntry{}
+	cache := map[retryCacheKey]retryCacheEntry{}
 	cacheLock := sync.Mutex{}
 	netoutgoing := make(chan UdpMessage, 1)
 	stats := NewDeliveryStats()
@@ -673,7 +711,7 @@ func TestQueueOutgoingRequestRejectsInvalidMessageWithoutCaching(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session id failed: expected nil error, received %v", err)
 	}
-	handled := queueOutgoingRequest(context.Background(), config, sessionID, outboundRequest{Message: message}, cache, &cacheLock, netoutgoing, stats)
+	handled := queueOutgoingRequest(context.Background(), config, sessionID, newPeerSequenceTracker(), outboundRequest{Message: message}, cache, &cacheLock, netoutgoing, stats)
 	if !handled {
 		t.Fatalf("invalid retry message handling mismatch: expected true, received false")
 	}

@@ -301,6 +301,11 @@ type RetryUdpServer struct {
 	done      chan struct{}
 }
 
+type retryCacheKey struct {
+	Sequence  int
+	MessageID MessageID
+}
+
 type retryCacheEntry struct {
 	Message         UdpMessage
 	AcceptedAt      time.Time

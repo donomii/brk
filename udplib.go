@@ -12,11 +12,39 @@ import (
 	"time"
 )
 
-var sequence int = makeInitialSequence()
-var sequenceLock sync.Mutex
+var defaultPeerSequences = newPeerSequenceTracker()
 
 // Qlength is the legacy default channel capacity. New code should set RetryConfig.QueueLength.
 var Qlength int = 2000
+
+type peerSequenceTracker struct {
+	lock      sync.Mutex
+	sequences map[string]int
+}
+
+func newPeerSequenceTracker() *peerSequenceTracker {
+	return &peerSequenceTracker{sequences: map[string]int{}}
+}
+
+func (tracker *peerSequenceTracker) next(address string, port int) int {
+	key := peerSequenceKey(address, port)
+	tracker.lock.Lock()
+	defer tracker.lock.Unlock()
+	current, exists := tracker.sequences[key]
+	if !exists {
+		current = makeInitialSequence()
+	}
+	current = current + 1
+	tracker.sequences[key] = current
+	return current
+}
+
+func peerSequenceKey(address string, port int) string {
+	if endpoint, err := endpointFromParts(address, port, "sequence target"); err == nil {
+		return endpoint.String()
+	}
+	return endpointString(address, port)
+}
 
 func makeInitialSequence() int {
 	var value [4]byte
@@ -27,14 +55,7 @@ func makeInitialSequence() int {
 	return int(binary.BigEndian.Uint32(value[:]) & maxInitialSequence)
 }
 
-func getSequence() int {
-	sequenceLock.Lock()
-	defer sequenceLock.Unlock()
-	sequence = sequence + 1
-	return sequence
-}
-
-func startUdpContext(ctx context.Context, hostName, portNum string, queueLength int, stats *DeliveryStats, writeResults chan WriteResult, processor func(incoming, outgoing chan UdpMessage)) (*UdpServer, error) {
+func startUdpContext(ctx context.Context, hostName, portNum string, queueLength int, stats *DeliveryStats, writeResults chan WriteResult, blockWriteResults bool, processor func(incoming, outgoing chan UdpMessage)) (*UdpServer, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("start UDP server failed: expected non-nil context")
 	}
@@ -84,7 +105,7 @@ func startUdpContext(ctx context.Context, hostName, portNum string, queueLength 
 	}()
 	go func() {
 		defer networkTasks.Done()
-		udpWriter(serverCtx, conn, server.Outgoing, server.controlOutgoing, server.writeResults, stats)
+		udpWriter(serverCtx, conn, server.Outgoing, server.controlOutgoing, server.writeResults, blockWriteResults, stats)
 	}()
 	go processor(server.Incoming, server.Outgoing)
 	go func() {
@@ -175,7 +196,7 @@ func readUDPDatagram(conn *net.UDPConn) ([]byte, netip.AddrPort, error) {
 	return append([]byte(nil), buffer[:n]...), normalizeEndpoint(source), nil
 }
 
-func udpWriter(ctx context.Context, conn *net.UDPConn, outgoing chan UdpMessage, control chan outboundDatagram, results chan WriteResult, stats *DeliveryStats) {
+func udpWriter(ctx context.Context, conn *net.UDPConn, outgoing chan UdpMessage, control chan outboundDatagram, results chan WriteResult, blockResults bool, stats *DeliveryStats) {
 	defer close(results)
 	for {
 		select {
@@ -187,7 +208,7 @@ func udpWriter(ctx context.Context, conn *net.UDPConn, outgoing chan UdpMessage,
 			if !ok {
 				return
 			}
-			writeApplicationMessage(conn, message, results, stats)
+			writeApplicationMessage(ctx, conn, message, results, blockResults, stats)
 		}
 	}
 }
@@ -218,7 +239,7 @@ func writeUDPMessageDetailed(conn *net.UDPConn, message UdpMessage) (netip.AddrP
 	return target, false, nil
 }
 
-func writeApplicationMessage(conn *net.UDPConn, message UdpMessage, results chan WriteResult, stats *DeliveryStats) {
+func writeApplicationMessage(ctx context.Context, conn *net.UDPConn, message UdpMessage, results chan WriteResult, blockResults bool, stats *DeliveryStats) {
 	target, permanent, err := writeUDPMessageDetailed(conn, message)
 	result := WriteResult{SessionID: message.SessionID, MessageID: message.MessageID, Sequence: message.Sequence, Target: target, Finished: time.Now(), Permanent: permanent}
 	if err != nil {
@@ -229,6 +250,13 @@ func writeApplicationMessage(conn *net.UDPConn, message UdpMessage, results chan
 		stats.addSent()
 	}
 	if message.Type == ackType {
+		return
+	}
+	if blockResults {
+		select {
+		case results <- result:
+		case <-ctx.Done():
+		}
 		return
 	}
 	select {
@@ -255,7 +283,7 @@ func StartUdpContext(ctx context.Context, hostName, portNum string, processor fu
 	if err != nil {
 		return nil, err
 	}
-	return startUdpContext(ctx, hostName, portNum, config.QueueLength, NewDeliveryStats(), nil, processor)
+	return startUdpContext(ctx, hostName, portNum, config.QueueLength, NewDeliveryStats(), nil, false, processor)
 }
 
 // StartUdp starts a local UDP server and blocks until the server stops.
@@ -271,7 +299,7 @@ func StartUdp(hostName, portNum string, processor func(incoming, outgoing chan U
 // SendMessage copies data and queues it for delivery to server:port.
 func SendMessage(outchan chan UdpMessage, data []byte, server string, port int) {
 	payload := append([]byte(nil), data...)
-	outchan <- UdpMessage{Data: payload, Address: server, Port: port, Sequence: getSequence(), Type: "", Cached: time.Now()}
+	outchan <- UdpMessage{Data: payload, Address: server, Port: port, Sequence: defaultPeerSequences.next(server, port), Type: "", Cached: time.Now()}
 }
 
 // NewAcknowledgement returns an acknowledgement preserving the message's protocol identity and target.

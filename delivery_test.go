@@ -129,7 +129,7 @@ func TestPermanentWriteResultFailsDelivery(t *testing.T) {
 	now := time.Now()
 	delivery := newDelivery(MessageID("ffeeddccbbaa99887766554433221100"))
 	message := UdpMessage{Address: "127.0.0.1", Port: 9000, Sequence: 42, SessionID: SessionID("00112233445566778899aabbccddeeff"), MessageID: delivery.ID()}
-	cache := map[int]retryCacheEntry{42: {Message: message, AcceptedAt: now, Attempts: 1, InFlight: true, Delivery: delivery}}
+	cache := map[retryCacheKey]retryCacheEntry{{Sequence: 42, MessageID: message.MessageID}: {Message: message, AcceptedAt: now, Attempts: 1, InFlight: true, Delivery: delivery}}
 	cacheLock := sync.Mutex{}
 	stats := NewDeliveryStats()
 	handleWriteResult(fastRetryConfig(), cache, &cacheLock, WriteResult{SessionID: message.SessionID, MessageID: message.MessageID, Sequence: 42, Finished: now.Add(time.Millisecond), Error: "write failed", Permanent: true}, stats)
@@ -143,6 +143,83 @@ func TestPermanentWriteResultFailsDelivery(t *testing.T) {
 	}
 	if len(cache) != 0 {
 		t.Fatalf("permanent write cache mismatch: expected %d entries, received %d", 0, len(cache))
+	}
+}
+
+func TestWriteResultsBackpressureDoesNotWedgeInFlight(t *testing.T) {
+	conn := listenLocalUDP(t)
+	defer closeUDPConn(t, conn)
+	target := listenLocalUDP(t)
+	defer closeUDPConn(t, target)
+	host, port := splitHostPort(t, target.LocalAddr().String())
+
+	results := make(chan WriteResult, 1)
+	results <- WriteResult{Sequence: 1, MessageID: "00000000000000000000000000000001"}
+
+	sessionID := SessionID("00112233445566778899aabbccddeeff")
+	msgID := MessageID("ffeeddccbbaa99887766554433221100")
+	message := UdpMessage{Data: []byte("backpressure"), Address: host, Port: port, Sequence: 2, Version: ProtocolV1, SessionID: sessionID, MessageID: msgID}
+	stats := NewDeliveryStats()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		writeApplicationMessage(context.Background(), conn, message, results, true, stats)
+	}()
+
+	// While results is full, writeApplicationMessage must block instead of dropping.
+	select {
+	case <-done:
+		t.Fatalf("write results backpressure mismatch: expected writeApplicationMessage to block on full channel, returned early")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Drain the pre-existing entry; the new WriteResult must now arrive and clear InFlight.
+	first := <-results
+	if first.Sequence != 1 {
+		t.Fatalf("pre-filled result mismatch: expected sequence 1, received %d", first.Sequence)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("write results backpressure timed out waiting for writeApplicationMessage to finish")
+	}
+
+	second := <-results
+	if second.Sequence != 2 || second.MessageID != msgID {
+		t.Fatalf("delivered write result mismatch: expected sequence 2 message %s, received sequence %d message %s", msgID, second.Sequence, second.MessageID)
+	}
+
+	now := time.Now()
+	delivery := newDelivery(msgID)
+	key := retryCacheKey{Sequence: 2, MessageID: msgID}
+	cache := map[retryCacheKey]retryCacheEntry{key: {Message: message, AcceptedAt: now, Attempts: 1, InFlight: true, Delivery: delivery}}
+	cacheLock := sync.Mutex{}
+	config := fastRetryConfig()
+	config.DisableDeliveryTimeout = true
+	handleWriteResult(config, cache, &cacheLock, second, stats)
+
+	cacheLock.Lock()
+	entry := cache[key]
+	cacheLock.Unlock()
+	if entry.InFlight {
+		t.Fatalf("in-flight flag mismatch: expected false after handling WriteResult, received true")
+	}
+
+	// Verify shutdown cancellation unblocks a stalled writeApplicationMessage without deadlocking.
+	results <- WriteResult{Sequence: 99}
+	ctx, cancel := context.WithCancel(context.Background())
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		writeApplicationMessage(ctx, conn, message, results, true, stats)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatalf("writeApplicationMessage shutdown timed out: expected cancellation to unblock full results send")
 	}
 }
 
